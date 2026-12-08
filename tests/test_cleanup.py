@@ -1,7 +1,6 @@
+import datetime
 from unittest import mock
 
-import pytest
-from django.core.files.storage import default_storage
 from django.core.management import call_command
 from django.db import models
 from preggy import expect
@@ -12,14 +11,6 @@ from django_unused_media.management.commands.cleanup_unused_media import (
 
 from .base import BaseTestCase
 from .models import CustomFileldsModel, CustomManagerModel, FileFieldsModel
-
-
-def win_os_walk(path):
-    yield 'C:/dir', None, [r'test\file.txt']      # Windows walk returns mixed slashes in list of files
-
-
-def win_os_abspath(path):
-    return path.replace('/', '\\')
 
 
 class TestCleanup(BaseTestCase):
@@ -73,26 +64,15 @@ class TestCleanup(BaseTestCase):
             .to_include(self.model3.custom_field.name)
 
     def test_get_all_media(self):
-        expect(get_all_media())\
-            .to_be_instance_of(set).to_length(5)\
-            .to_include(self.model1.file_field.name)\
-            .to_include(self.model1.image_field.name)\
-            .to_include(self.model2.file_field.name)\
-            .to_include(self.model2.image_field.name)\
-            .to_include(self.model3.custom_field.name)
+        expect(set(get_all_media())).to_equal({
+            self.model1.file_field.name,
+            self.model1.image_field.name,
+            self.model2.file_field.name,
+            self.model2.image_field.name,
+            self.model3.custom_field.name,
+        })
 
-    def test_get_all_media_with_additional(self):
-        self._media_create(u'file.txt')
-        expect(get_all_media())\
-            .to_be_instance_of(set).to_length(6)\
-            .to_include(self.model1.file_field.name)\
-            .to_include(self.model1.image_field.name)\
-            .to_include(self.model2.file_field.name)\
-            .to_include(self.model2.image_field.name)\
-            .to_include(self.model3.custom_field.name)\
-            .to_include('file.txt')
-
-    def test_get_all_media_with_exclude(self):
+    def test_get_unused_media_with_exclude(self):
         self._media_create(u'file.txt')
         self._media_create(u'.file2.txt')
         self._media_create(u'test.txt')
@@ -100,32 +80,18 @@ class TestCleanup(BaseTestCase):
         self._media_create(u'one.png')
         self._media_create(u'two.png')
         self._media_create(u'three.png')
-        expect(get_all_media(['.*', '*.png', 'test.txt']))\
-            .to_be_instance_of(set).to_length(7)\
-            .to_include(self.model1.file_field.name)\
-            .to_include(self.model1.image_field.name)\
-            .to_include(self.model2.file_field.name)\
-            .to_include(self.model2.image_field.name)\
-            .to_include(self.model3.custom_field.name)\
-            .to_include('file.txt')\
-            .Not.to_include('.file2.txt')\
-            .Not.to_include('test.txt')\
-            .to_include('do_not_exclude/test.txt')
+        expect(get_unused_media(['.*', '*.png', 'test.txt'])).to_equal({'file.txt', 'do_not_exclude/test.txt'})
 
-    def test_get_all_media_with_exclude_folder(self):
+    def test_get_unused_media_with_exclude_folder(self):
         self._media_create(u'exclude_dir/file1.txt')
         self._media_create(u'exclude_dir/file2.txt')
         self._media_create(u'file3.txt')
-        expect(get_all_media(['exclude_dir/*']))\
-            .to_be_instance_of(set).to_length(6)\
-            .to_include(self.model1.file_field.name)\
-            .to_include(self.model1.image_field.name)\
-            .to_include(self.model2.file_field.name)\
-            .to_include(self.model2.image_field.name)\
-            .to_include(self.model3.custom_field.name)\
-            .to_include('file3.txt')\
-            .Not.to_include('exclude_dir/file1.txt')\
-            .Not.to_include('exclude_dir/file2.txt')
+        expect(get_unused_media(['exclude_dir/*'])).to_equal({'file3.txt'})
+
+    def test_get_unused_media_with_exclude_directory(self):
+        self._media_create(u'exclude_dir/nested/file1.txt')
+        self._media_create(u'exclude_dir_not/file2.txt')
+        expect(get_unused_media(['exclude_dir/'])).to_equal({'exclude_dir_not/file2.txt'})
 
     def test_get_unused_media_with_minimum_file_age(self):
         self._media_create(u'fresh_file.txt')
@@ -137,22 +103,6 @@ class TestCleanup(BaseTestCase):
         expect(get_unused_media(minimum_file_age=60)) \
             .to_be_instance_of(set).to_length(1) \
             .to_include('fresh_file.txt')
-
-    def test_get_unused_media_checks_age_of_unused_files_only(self):
-        self._media_create(u'notused.txt', file_age=70)
-        with mock.patch.object(
-            default_storage, 'get_modified_time', wraps=default_storage.get_modified_time,
-        ) as get_modified_time:
-            expect(get_unused_media(minimum_file_age=60)).to_equal({'notused.txt'})
-        get_modified_time.assert_called_once_with('notused.txt')
-
-    @pytest.mark.skip(reason="TODO")
-    @mock.patch('django_unused_media.cleanup.os.path.abspath', side_effect=win_os_abspath)
-    @mock.patch('django_unused_media.cleanup.os.walk', side_effect=win_os_walk)
-    def test_get_all_media_win(self, mock_walk, mock_abspath):
-        expect(get_all_media())\
-               .to_be_instance_of(set).to_length(1)\
-               .to_include(r'C:\dir\test\file.txt')
 
     def test_get_unused_media_empty(self):
         expect(get_unused_media()).to_be_empty()
@@ -229,3 +179,15 @@ class TestCleanup(BaseTestCase):
             .to_be_instance_of(set) \
             .to_include(model_active.file_field.name) \
             .to_include(model_not_active.file_field.name)
+
+
+def test_storage_listing_dates_in_bulk_is_asked_alone():
+    modified_at = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
+    storage = mock.Mock(spec=['list_all_modified_times', 'listdir', 'get_modified_time'])
+    storage.list_all_modified_times.return_value = [('dir/file.txt', modified_at)]
+
+    with mock.patch('django_unused_media.management.commands.cleanup_unused_media.default_storage', storage):
+        assert get_all_media() == {'dir/file.txt': modified_at.timestamp()}
+
+    storage.listdir.assert_not_called()
+    storage.get_modified_time.assert_not_called()
