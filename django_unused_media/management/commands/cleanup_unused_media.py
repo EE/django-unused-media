@@ -7,7 +7,6 @@ from django.apps import apps
 from django.conf import settings
 from django.core.files.storage import default_storage
 from django.core.management.base import BaseCommand
-from django.core.validators import EMPTY_VALUES
 from django.db import models
 
 logger = logging.getLogger(__name__)
@@ -33,9 +32,9 @@ class Command(BaseCommand):
 
         parser.add_argument('--minimum-file-age',
                             dest='minimum_file_age',
-                            default=60,
+                            default=24 * 60 * 60,
                             type=int,
-                            help='Skip files younger this age (sec)')
+                            help='Skip files younger than this age (sec), a day by default')
 
         parser.add_argument('--remove-empty-dirs',
                             dest='remove_empty_dirs',
@@ -53,8 +52,8 @@ class Command(BaseCommand):
         self.verbosity = options['verbosity']
 
         unused_media = get_unused_media(
-            exclude=options.get('exclude'),
-            minimum_file_age=options.get('minimum_file_age'),
+            exclude=options['exclude'],
+            minimum_file_age=options['minimum_file_age'],
         )
 
         if not unused_media:
@@ -64,11 +63,11 @@ class Command(BaseCommand):
         self._report('Files to remove:\n' + '\n'.join(sorted(unused_media)), verbosity=2)
         self._report('Total files will be removed: {}'.format(len(unused_media)))
 
-        if options.get('dry_run'):
+        if options['dry_run']:
             self._report('Dry run. Exit.')
             return
 
-        if options.get('interactive'):
+        if options['interactive']:
             question = 'Are you sure you want to remove {} unused files? (y/N)'.format(len(unused_media))
             if input(question).upper() != 'Y':
                 self._report('Interrupted by user. Exit.')
@@ -76,7 +75,7 @@ class Command(BaseCommand):
 
         remove_media(unused_media)
 
-        if options.get('remove_empty_dirs'):
+        if options['remove_empty_dirs']:
             remove_empty_dirs()
 
         self._report('Done. Total files removed: {}'.format(len(unused_media)))
@@ -92,35 +91,23 @@ def get_used_media():
     """
 
     media = set()
-    total_refs = 0
 
     fields = get_file_fields()
 
     logger.info("Starting to scan %d fields for media references", len(fields))
 
     for field in fields:
-        is_null = {
-            '%s__isnull' % field.name: True,
-        }
-        is_empty = {
-            '%s' % field.name: '',
-        }
-
-        field_values = field.model._base_manager \
-            .values_list(field.name, flat=True) \
-            .exclude(**is_empty).exclude(**is_null)
-
-        field_refs = 0
-        for value in field_values:
-            if value not in EMPTY_VALUES:
-                media.add(value)
-                field_refs += 1
-                total_refs += 1
+        field_refs = list(
+            field.model._base_manager
+            .exclude(**{field.name: ''}).exclude(**{'%s__isnull' % field.name: True})
+            .values_list(field.name, flat=True)
+        )
+        media.update(field_refs)
 
         logger.info(
-            "Scanning %s.%s.%s... got %d media refs, total media refs now is %d",
+            "Scanning %s.%s.%s... got %d media refs, %d unique media refs so far",
             field.model._meta.app_label, field.model._meta.model_name,
-            field.name, field_refs, total_refs,
+            field.name, len(field_refs), len(media),
         )
 
     logger.info("Finished scanning. Found %d unique media references", len(media))
@@ -128,86 +115,87 @@ def get_used_media():
     return media
 
 
-def get_all_media(exclude=None):
+def get_all_media():
     """
-        Get all media entries from storage
+        Get every file in storage with its modification timestamp
     """
 
-    if not exclude:
-        exclude = []
+    media = {}
 
     logger.info("Starting to scan media storage for files")
 
-    all_media = _get_media_recursive(default_storage, '', exclude)
+    for name, modified_at in _list_media(default_storage):
+        media[name] = modified_at.timestamp()
+        if len(media) % REPORT_EVERY_N_FILES == 0:
+            logger.info("Listed %d files so far", len(media))
 
-    logger.info("Finished scanning storage. Found %d files", len(all_media))
+    logger.info("Finished scanning storage. Found %d files", len(media))
 
-    return all_media
+    return media
 
 
 REPORT_EVERY_N_FILES = 1000
 
 
-def _get_media_recursive(storage, prefix, pathexclude):
+def _list_media(storage):
+    """
+        Yield the name and modification time of every file in storage
+    """
+    # Django's Storage API lists names alone, which leaves a request per file to learn its age.
+    # A storage that lists the dates in bulk offers list_all_modified_times() instead.
+    list_all_modified_times = getattr(storage, 'list_all_modified_times', None)
+    if list_all_modified_times:
+        return list_all_modified_times()
+    return _list_directory(storage, '')
+
+
+def _list_directory(storage, prefix):
     directories, files = storage.listdir(prefix)
-    media = set()
-
     for name in files:
-        name = prefix + name
-        for e in pathexclude:
-            if re.match(r'^%s$' % re.escape(e).replace('\\*', '.*'), name):
-                break
-        else:
-            media.add(name)
-            if len(media) % REPORT_EVERY_N_FILES == 0:
-                logger.info("Prefix %s has %d flat files so far", prefix, len(media))
-
+        yield prefix + name, storage.get_modified_time(prefix + name)
     for directory in directories:
-        directory = prefix + directory + '/'
-        for e in pathexclude:
-            if re.match(r'^%s$' % re.escape(e).replace('\\*', '.*'), directory):
-                break
-        else:
-            len_before = len(media)
-            media |= _get_media_recursive(storage, directory, pathexclude)
-            len_after = len(media)
-            if len_after // REPORT_EVERY_N_FILES > len_before // REPORT_EVERY_N_FILES:
-                logger.info("Prefix %s has %d flat and nested files so far", prefix, len_after)
-
-    return media
+        yield from _list_directory(storage, prefix + directory + '/')
 
 
-def get_unused_media(exclude=None, minimum_file_age=None):
+def _exclusion(patterns):
+    """
+        A test of whether a name, or a directory above it ('a/', 'a/b/'), matches a pattern where * is any text
+    """
+    compiled = [re.compile(r'^%s$' % re.escape(pattern).replace('\\*', '.*')) for pattern in patterns]
+
+    def excluded(name):
+        parts = name.split('/')
+        paths = ['/'.join(parts[:depth]) + '/' for depth in range(1, len(parts))] + [name]
+        return any(pattern.match(path) for pattern in compiled for path in paths)
+
+    return excluded
+
+
+def get_unused_media(exclude=(), minimum_file_age=0):
     """
         Get media which are not used in models
     """
 
-    if not exclude:
-        exclude = []
-
-    all_media = get_all_media(exclude)
     # A file uploaded just before the references are read may belong to a row
-    # whose transaction has not committed yet, so file ages count back from this moment.
-    references_read_at = time.time()
+    # whose transaction has not committed yet,
+    # so a file counts as old only if it was old enough before the scan started.
+    old_until = time.time() - minimum_file_age
+    all_media = get_all_media()
     used_media = get_used_media()
+    excluded = _exclusion(exclude)
 
-    unused = all_media - used_media
-    missing = used_media - all_media
+    unreferenced = {
+        name: modified_at for name, modified_at in all_media.items()
+        if name not in used_media and not excluded(name)
+    }
+    unused = {name for name, modified_at in unreferenced.items() if modified_at <= old_until}
 
     logger.info(
-        "Analysis complete: %d total files, %d used files, %d unused files, %d missing files",
-        len(all_media), len(used_media), len(unused), len(missing),
+        "Analysis complete: %d total files, %d used files, %d unused files, %d missing files, "
+        "%d more unused files younger than %d s left alone",
+        len(all_media), len(used_media), len(unused), len(used_media - all_media.keys()),
+        len(unreferenced) - len(unused), minimum_file_age,
     )
-
-    if minimum_file_age:
-        # Only the unused files are checked:
-        # on remote storage each check is a request of its own.
-        logger.info("Checking age of %d unused files", len(unused))
-        unused = {
-            name for name in unused
-            if references_read_at - default_storage.get_modified_time(name).timestamp() >= minimum_file_age
-        }
-        logger.info("%d unused files are at least %d s old", len(unused), minimum_file_age)
 
     return unused
 

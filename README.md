@@ -61,9 +61,16 @@ Also you can exclude entire folder or some files in that folder (path should be 
 
 #### `--minimum-file-age`, seconds
 
-*Default = 60 (one minute)*
+*Default = 86400 (one day)*
 
-Minimum file age to consider for cleanup. All files younger this age will be skipped. 
+Minimum file age to consider for cleanup. All files younger than this age will be skipped.
+A process holding a fresh file may not have saved its reference yet,
+and a long-running one may take a while to.
+
+Django's Storage API lists names alone, so learning each file's age takes a request per file.
+A storage that can list every file with its date in bulk, as an S3 bucket can,
+offers a `list_all_modified_times()` method yielding `(name, modified_time)` pairs,
+and the scan uses that instead.
 
 #### `--remove-empty-dirs`
 
